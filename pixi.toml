@@ -12,11 +12,17 @@ openimageio = "*"
 py-openimageio = "*"
 openexr = "*"
 pytest = "*"
+cmake = "*"
+ninja = "*"
+cxx-compiler = "*"
+pybind11 = "*"
+llvm-openmp = "*"
 
 [pypi-dependencies]
 radiance_denoise = { path = ".", editable = true }
 
 [tasks]
+build-native = { cmd = "cmake -G Ninja -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build", description = "Build the native (C++/OpenMP) denoiser extension" }
 test = { cmd = "pytest tests -q", description = "Run unit tests" }
 probe-noise-color = { cmd = "python probes/probe_noise_color.py", description = "Confirm noise white vs colored" }
 validate = { cmd = "python scripts/validate.py", description = "Measure noise reduction + edge preservation" }

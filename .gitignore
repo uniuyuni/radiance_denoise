@@ -11,3 +11,9 @@ dist/
 
 # generated comparison images
 outputs/
+
+# native build tree + compiled extension (built via `pixi run build-native`)
+native/build/
+radiance_denoise/_native*.so
+radiance_denoise/_native*.dylib
+radiance_denoise/_native*.pyd
