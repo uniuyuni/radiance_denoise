@@ -1,0 +1,13 @@
+# pixi environment (huge, reproducible from pixi.lock)
+.pixi/
+
+# python caches / build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# generated comparison images
+outputs/

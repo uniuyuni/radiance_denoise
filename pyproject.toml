@@ -1,0 +1,18 @@
+[project]
+name = "radiance_denoise"
+version = "0.1.0"
+description = "Lightweight signal-dependent (Poisson-Gaussian) image denoiser via VST + guided filter. Shares a noise-model core with radiance_codec."
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.23"]
+
+[project.optional-dependencies]
+exr = ["OpenImageIO"]
+torch = ["torch"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["radiance_denoise*"]
