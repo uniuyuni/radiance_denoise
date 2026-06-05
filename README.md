@@ -1,120 +1,127 @@
 # radiance_denoise
 
-Lightweight, signal-dependent image denoiser for HDR / float imagery.
+Real-time, edge-aware denoiser for **float32 / HDR linear** imagery. Tuned to
+match (and aim past) a Lightroom-classic luminance+color noise reduction, while
+running in a few milliseconds on the GPU.
 
-## Why this exists
+Python is the entry point; all compute lives in a small C++ core with **CPU
+(OpenMP)** and **Metal (Apple GPU)** backends (CUDA planned).
 
-Real photographic noise is **signal-dependent** (Poisson-Gaussian):
-`var(I) = a*I + b`. A fixed-strength edge-preserving smoother fails because it
-applies the same strength everywhere — too little in the dark (noisy) regions,
-too much in the bright (clean) ones.
+- **Linear in, linear out** — fits a `denoise → tonemap` production pipeline.
+- **Density-preserving** — denoises in a perceptual space, so shadows don't wash
+  out the way linear-light denoising + display gamma does (see the spec for why).
+- **Fast** — 1024²×3 in **~6.5 ms** on an Apple M1 GPU, ~30–40 ms on the CPU.
 
-The fix is a classic but underused trick:
+Full algorithm and parameters: **[SPEC.md](SPEC.md)**.
 
-1. **Estimate** `(a, b)` blindly from the image (`noise_model.py`).
-2. **Variance-stabilize** with a generalized Anscombe transform (VST) so the
-   noise becomes unit-variance white Gaussian (`vst.py`).
-3. **Smooth** with a cheap O(N) edge-preserving guided filter at a single fixed
-   strength (`filters.py`).
-4. **Invert** the VST.
+## Install
 
-The VST is what makes a dumb, fast filter adapt correctly to signal-dependent
-noise — without any per-pixel strength bookkeeping.
+### Python (with the native backend)
 
-The same VST preconditioning lets a *tiny* learned denoiser match a much larger
-one: feed it VST-normalized input (`precondition.py`) so it only has to learn
-one-level white-Gaussian denoising.
-
-## Relationship to radiance_codec
-
-The noise-model core is shared with the `radiance_codec` project. There, the
-same decomposition powers distribution-faithful near-lossless compression:
-remove the (provably incompressible) sensor noise, compress the clean signal,
-and re-synthesize statistically-matching noise on decode.
-
-## Install / run
-
-This project ships a self-contained pixi environment (numpy + OpenImageIO +
-pytest) and small EXR fixtures, so everything runs standalone:
+Uses a self-contained [pixi](https://pixi.sh) environment (numpy + OpenImageIO +
+a C++ toolchain) and bundled EXR fixtures:
 
 ```bash
 pixi install
-pixi run test                # unit tests (9 passing)
-pixi run probe-noise-color   # confirm noise is white vs colored (bundled fixture)
-pixi run validate            # noise reduction + edge preservation
+pixi run build-native     # builds the CPU/Metal extension into the package
+pixi run test             # 25 unit tests
 ```
 
-Sample data lives in `data/` as small 512x512 EXR crops: a real Fujifilm capture
-(colored sensor noise) and a smooth sky crop. No dependency on the radiance_codec
-corpus.
-
-Or use the pure-numpy core as a library (EXR I/O via the optional `exr` extra):
+Numpy-only reference (no native backend, no GPU) via pip:
 
 ```bash
-pip install -e .            # numpy only
-pip install -e ".[exr]"     # + OpenImageIO for EXR I/O
+pip install -e ".[exr]"   # numpy + OpenImageIO for EXR I/O
 ```
+
+### C / C++
+
+Builds a static core library `librdn.a` and the public header
+`native/include/rdn/denoise.hpp`:
+
+```bash
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build      # -> native/build/librdn.a
+```
+
+Consume it from your CMake project:
+
+```cmake
+add_subdirectory(native)             # provides the `rdn` target
+target_link_libraries(myapp PRIVATE rdn)   # carries OpenMP + Metal linkage
+```
+
+(pybind11 is optional — found ⇒ the Python module is built too; absent ⇒ core only.)
 
 ## Usage
 
+### Python
+
 ```python
 import numpy as np
-from radiance_denoise import estimate_noise, denoise
+from radiance_denoise.native import denoise_native, metal_available
 
-img = ...  # (H, W, C) float, linear light
-model = estimate_noise(img)         # var(I) = a*I + b per channel
-clean = denoise(img, strength=1.0)  # multiscale, adaptive, shadow-aware (default)
+img = ...  # (H, W, 3) float32, linear light
 
-# optional tuning knobs:
-#   strength        overall amount (e.g. 0.5 = gentler everywhere)
-#   shadow_floor    gentleness in shadows; keeps faint dark detail (default 0.4,
-#                   lower = gentler / more shadow grain; 1.0 = uniform)
-#   coherence_gain  protect structure coherent across scales (default 3.0; 0 = off)
-#   decorrelate     luma/chroma denoising; cuts color noise hard (default True, >=3ch)
-#   adaptive=False  plain fixed-strength single map
+out = denoise_native(img, luminance=50, color=50)   # device="auto" -> GPU if present
+# out is linear float32, same shape; display with your tonemap/gamma.
+
+print("GPU:", metal_available())
 ```
 
-### Multi-frame stacking (deep shadows)
-
-Sub-noise shadow detail (CNR < 1) cannot be recovered faithfully from a single
-frame by any method -- the signal is below the noise. The faithful fix is more
-photons: stack an aligned burst / pixel-shift sequence. Noise drops ~sqrt(N), so
-the detail becomes separable.
+Pure-numpy reference (readable, no native build):
 
 ```python
-from radiance_denoise import stack, estimate_noise
-
-model = estimate_noise(frames[0])     # single-frame noise model
-out = stack(frames, model=model)      # align + robust merge + reduced-noise denoise
+from radiance_denoise import denoise
+out = denoise(img, luminance=50, color=50)
 ```
 
-`stack` aligns by phase correlation, rejects ghosting/outliers with a noise-model
-sigma clip, then denoises the merged result (whose noise is ~1/N). In a synthetic
-burst, PSNR rises ~+6 dB per 4x frames and the deep-shadow edge/texture that a
-single frame loses is recovered.
+Key parameters (both APIs):
+
+| name | default | meaning |
+|------|---------|---------|
+| `luminance` | 50 | luma NR strength, 0–100 (Lightroom-style) |
+| `color` | 50 | chroma NR strength, 0–100 |
+| `gamma`, `white` | 2.2, auto | perceptual transform — **match your display tonemap** so density is preserved end to end (`white` = linear value mapped to 1.0; auto = 99.5th percentile) |
+| `device` | `"auto"` | `"auto"` / `"cpu"` / `"metal"` (native only) |
+| `subsample` | 4 | fast guided-filter ratio; `1` = exact (numpy-identical), `4` ≈ same look, much faster (native only) |
+
+### C++
+
+```cpp
+#include "rdn/denoise.hpp"
+
+std::vector<float> in(H*W*C), out(H*W*C);   // row-major, linear light
+rdn::Params p;                               // luminance=50, color=50, gamma=2.2, white=auto
+rdn::denoise(in.data(), out.data(), H, W, C, p, rdn::Device::Auto);
+```
+
+A runnable example is in `native/example/example.cpp`.
 
 ## Layout
 
 ```
-radiance_denoise/
-  noise_model.py   blind signal-dependent noise estimation (a, b per channel)
-  vst.py           generalized Anscombe forward / inverse
-  filters.py       O(N) box + guided filter
-  multiscale.py    a-trous decomposition + per-band Wiener (colored-noise denoise)
-  nlm.py           fast non-local means (gradient + repeating-detail preservation)
-  denoise.py       colored (default), nlm, vst, tier0; channel decorrelation
-  stacking.py      multi-frame align + robust merge (faithful deep-shadow recovery)
-  synth.py         colored Poisson-Gaussian noise + scene generator (for GT eval)
-  precondition.py  VST normalization hook for a small learned denoiser
-  io.py            optional EXR read/write (OpenImageIO)
-probes/probe_noise_color.py   confirm noise is white vs colored
-scripts/validate.py           noise reduction + edge preservation (real EXR)
-scripts/validate_synthetic.py PSNR/MSE vs ground truth (white & colored noise)
-tests/                        numpy-only unit tests
+radiance_denoise/      Python package
+  denoise.py           denoise() — numpy reference (perceptual, edge-aware)
+  perceptual.py        the algorithm (perceptual-space, luma/chroma guided)
+  native.py            denoise_native() — entry point to the C++/GPU core
+  filters.py           O(N) box + guided filter (numpy)
+  multiscale.py        a-trous utilities (noise-std estimation)
+  noise_model.py       blind signal-dependent noise model (a, b) — shared utility
+  precondition.py      VST hook to precondition a small learned denoiser (AI track)
+  stacking.py          multi-frame align + robust merge (deep-shadow recovery)
+  synth.py, io.py      test-scene generators / optional EXR I/O
+native/                C++ core
+  include/rdn/denoise.hpp   public C/C++ API
+  src/cpu.cpp               CPU backend (OpenMP)
+  src/metal.mm             Metal GPU backend (runtime-compiled shaders)
+  src/dispatch.cpp         device selection
+  bindings/module.cpp      pybind11 module
+scripts/   validate + GPU comparison tools
+tests/     numpy + native parity tests
 ```
 
-The real sensor noise is **colored** (spatially correlated, rho~0.6) — measured
-by `probe_noise_color.py`. A single small-radius filter leaves the low-frequency
-correlated component, so the default `colored` method uses a multiscale a-trous
-decomposition with per-band empirical-Wiener shrinkage. On ground truth it beats
-single-scale guided filtering by ~7-8 dB PSNR and removes the correlated noise.
+## Relationship to radiance_codec
+
+The signal/noise decomposition is shared with the `radiance_codec` project: the
+denoiser is the codec's degrain front end, and the `noise_model` (var = a·I + b)
+feeds distribution-faithful noise re-synthesis for near-lossless compression.
