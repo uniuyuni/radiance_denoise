@@ -20,6 +20,10 @@ struct Params {
     float white = 0.0f;       // linear value mapped to 1.0 before gamma; <=0 => auto
     int lum_radius = 2;       // edge-preserving luma guided-filter radius
     int color_radius = 8;     // edge-aware chroma guided-filter radius
+    int subsample = 4;        // fast guided filter ratio (1 = exact; chroma uses
+                              // this, luma uses max(1, subsample/2)). Detail is
+                              // preserved because the final apply uses the full-
+                              // res guide; only the a/b statistics are low-res.
 };
 
 // in/out: row-major, H*W*C float32, C in {1,3,4} (extra channels passed through).

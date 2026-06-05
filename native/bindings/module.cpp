@@ -10,7 +10,8 @@
 namespace py = pybind11;
 
 static py::array denoise_py(py::array image, double luminance, double color,
-                            double gamma, py::object white, std::string device) {
+                            double gamma, py::object white, std::string device,
+                            int subsample) {
     auto a = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(image);
     if (!a) throw std::runtime_error("image must be a real float array");
     auto info = a.request();
@@ -33,6 +34,7 @@ static py::array denoise_py(py::array image, double luminance, double color,
     p.color = (float)color;
     p.gamma = (float)gamma;
     p.white = white.is_none() ? 0.0f : (float)white.cast<double>();
+    p.subsample = subsample;
 
     rdn::Device dev = rdn::Device::Auto;
     if (device == "cpu")
@@ -56,7 +58,8 @@ PYBIND11_MODULE(_native, m) {
     m.doc() = "radiance_denoise native core (CPU/OpenMP now; Metal/CUDA backends planned)";
     m.def("denoise", &denoise_py, py::arg("image"), py::arg("luminance") = 50.0,
           py::arg("color") = 50.0, py::arg("gamma") = 2.2, py::arg("white") = py::none(),
-          py::arg("device") = "auto",
-          "Perceptual-space, edge-aware denoise. Linear in, linear out.");
+          py::arg("device") = "auto", py::arg("subsample") = 4,
+          "Perceptual-space, edge-aware denoise. Linear in, linear out. "
+          "subsample=1 is the exact guided filter; >1 uses the fast guided filter.");
     m.def("metal_available", &rdn::metal_available);
 }

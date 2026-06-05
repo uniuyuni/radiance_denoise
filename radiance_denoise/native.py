@@ -28,11 +28,14 @@ def denoise_native(
     gamma: float = 2.2,
     white: float | None = None,
     device: str = "auto",
+    subsample: int = 4,
 ) -> np.ndarray:
     """Perceptual-space, edge-aware denoise via the native core. Linear in/out.
 
     ``device``: ``"auto"`` (GPU if available else CPU), ``"cpu"``, or
-    ``"metal"``/``"gpu"``. Mirrors ``radiance_denoise.denoise(method="lr")``.
+    ``"metal"``/``"gpu"``. ``subsample``: fast guided filter ratio (1 = exact,
+    matches the numpy reference; >1 is faster with full-res edges preserved).
+    Mirrors ``radiance_denoise.denoise(method="lr")``.
     """
     if _ext is None:
         raise RuntimeError(
@@ -40,4 +43,5 @@ def denoise_native(
             "(or use radiance_denoise.denoise(method='lr') for the numpy reference)"
         )
     arr = np.ascontiguousarray(image, dtype=np.float32)
-    return _ext.denoise(arr, float(luminance), float(color), float(gamma), white, device)
+    return _ext.denoise(arr, float(luminance), float(color), float(gamma), white, device,
+                        int(subsample))
