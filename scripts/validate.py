@@ -97,9 +97,17 @@ def main() -> None:
     for c in range(C):
         base[:, :, c] = guided_self(img[:, :, c], 2, eps=(args.strength * sig_mid) ** 2 + 1e-12)
     results = {"baseline_fixed": base}
-    results["tier0"] = denoise(img, strength=args.strength, model=model, method="tier0")
-    results["vst"] = denoise(img, strength=args.strength, model=model, method="vst")
-    results["colored"] = denoise(img, strength=args.strength, model=model, method="colored")
+    results["denoise L50/C50"] = denoise(img.astype(np.float32), luminance=50, color=50)
+    results["denoise L30/C30"] = denoise(img.astype(np.float32), luminance=30, color=30)
+    try:
+        from radiance_denoise.native import HAVE_NATIVE, denoise_native, metal_available
+
+        if HAVE_NATIVE:
+            results["native cpu"] = denoise_native(img.astype(np.float32), device="cpu")
+            if metal_available():
+                results["native metal"] = denoise_native(img.astype(np.float32), device="metal")
+    except Exception:
+        pass
 
     for name, den in results.items():
         dd, bb = flat_noise_split(den)
@@ -107,7 +115,8 @@ def main() -> None:
         print(f"{name:16s} {dd:12.5f} {bb:14.5f} {er:13.3f}")
 
     print("\nlower noise = better removal; edge retain near 1.0 = edges preserved.")
-    print("vst should cut noise in BOTH dark and bright; fixed baseline cannot.")
+    print("the perceptual denoise should cut noise in BOTH dark and bright; the")
+    print("fixed baseline cannot. native cpu/metal must match the numpy denoise.")
 
 
 if __name__ == "__main__":

@@ -105,18 +105,16 @@ def stack(
     align: bool = True,
     kappa: float | None = 3.0,
     post_denoise: bool = True,
-    strength: float = 0.5,
     **denoise_kwargs,
 ) -> np.ndarray:
     """Align + robustly merge frames, then (optionally) denoise the merged result.
 
-    ``model`` is the single-frame noise model; after merging N frames the noise is
-    ~1/N, so the post-denoise uses a reduced model.
+    ``model`` is the single-frame noise model used for robust merging. The
+    post-denoise is the perceptual edge-aware pass (``denoise``); pass
+    ``luminance``/``color`` via ``denoise_kwargs`` (gentle values suit an already
+    low-noise merge).
     """
-    merged, n_eff = merge(frames, model=model, align=align, kappa=kappa)
-    if post_denoise and model is not None:
-        valid = n_eff[n_eff > 0]
-        n = max(float(np.median(valid)) if valid.size else 1.0, 1.0)
-        reduced = NoiseModel(a=np.asarray(model.a) / n, b=np.asarray(model.b) / n)
-        merged = denoise(merged, model=reduced, strength=strength, **denoise_kwargs)
+    merged, _ = merge(frames, model=model, align=align, kappa=kappa)
+    if post_denoise:
+        merged = denoise(merged, **denoise_kwargs)
     return merged

@@ -18,8 +18,7 @@ end + noise re-synthesis for distribution-faithful near-lossless compression).
 from .noise_model import NoiseModel, estimate_noise
 from .vst import gat_forward, gat_inverse
 from .filters import box_filter, guided_filter, guided_self
-from .multiscale import atrous_decompose, atrous_reconstruct, denoise_multiscale_channel
-from .nlm import nlm_denoise_channel
+from .multiscale import atrous_decompose, atrous_reconstruct
 from .perceptual import denoise_perceptual, from_perceptual, to_perceptual
 from .denoise import denoise
 from .precondition import to_network_input, from_network_output
@@ -38,8 +37,6 @@ __all__ = [
     "guided_self",
     "atrous_decompose",
     "atrous_reconstruct",
-    "denoise_multiscale_channel",
-    "nlm_denoise_channel",
     "denoise_perceptual",
     "to_perceptual",
     "from_perceptual",

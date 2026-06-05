@@ -19,7 +19,7 @@ def _scene(seed=0, H=192, W=192):
 def test_native_matches_numpy_reference():
     noisy = _scene()
     white = float(np.percentile(noisy[:, :, :3].mean(2), 99.5)) + 1e-8
-    ref = denoise(noisy, method="lr", luminance=50, color=50, gamma=2.2, white=white)
+    ref = denoise(noisy, luminance=50, color=50, gamma=2.2, white=white)
     # subsample=1 -> exact guided filter, must match the numpy reference closely.
     nat = denoise_native(noisy, luminance=50, color=50, gamma=2.2, white=white,
                          device="cpu", subsample=1)

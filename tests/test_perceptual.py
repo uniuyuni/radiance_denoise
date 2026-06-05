@@ -31,7 +31,7 @@ def test_perceptual_reduces_mse():
 
 def test_perceptual_linear_out_nonnegative_finite():
     _, noisy = _color_scene(1)
-    out = denoise(noisy, method="lr", luminance=50, color=50)
+    out = denoise(noisy, luminance=50, color=50)
     assert out.shape == noisy.shape
     assert out.dtype == noisy.dtype
     assert np.isfinite(out).all()

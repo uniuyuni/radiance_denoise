@@ -40,7 +40,7 @@ def test_stack_improves_psnr():
     clean = smooth_scene(128, 128)
     frames = [add_colored_noise(clean, 0.02, 1e-4, corr_radius=1, seed=s) for s in range(8)]
     model = NoiseModel(a=np.array([0.02]), b=np.array([1e-4]))
-    out = stack(frames, model=model, align=False, post_denoise=True, strength=0.5)
+    out = stack(frames, model=model, align=False, post_denoise=True, luminance=30, color=30)
 
     def mse(x):
         return float(np.mean((x - clean) ** 2))

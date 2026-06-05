@@ -16,18 +16,18 @@ def _noisy_scene(seed=0):
     return clean, noisy
 
 
-def test_vst_reduces_mse():
+def test_denoise_reduces_mse():
     clean, noisy = _noisy_scene()
-    den = denoise(noisy, strength=1.0, method="vst")
-    mse_noisy = float(np.mean((noisy - clean) ** 2))
-    mse_den = float(np.mean((den - clean) ** 2))
-    assert mse_den < mse_noisy
-
-
-def test_tier0_reduces_mse():
-    clean, noisy = _noisy_scene(1)
-    den = denoise(noisy, strength=1.0, method="tier0")
+    den = denoise(noisy, luminance=50, color=50)
     assert float(np.mean((den - clean) ** 2)) < float(np.mean((noisy - clean) ** 2))
+
+
+def test_denoise_linear_out_nonnegative():
+    _, noisy = _noisy_scene(1)
+    den = denoise(noisy)
+    assert den.shape == noisy.shape
+    assert np.isfinite(den).all()
+    assert (den >= 0).all()
 
 
 def test_precondition_roundtrip():
