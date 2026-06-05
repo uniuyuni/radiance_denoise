@@ -13,7 +13,10 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -120,6 +123,40 @@ kernel void sub(device const float* a [[buffer(0)]],
     out[gid] = a[gid] - b[gid];
 }
 
+kernel void downsample_nn(device const float* x [[buffer(0)]],
+                          device float* out [[buffer(1)]],
+                          constant int& H  [[buffer(2)]],
+                          constant int& W  [[buffer(3)]],
+                          constant int& Hs [[buffer(4)]],
+                          constant int& Ws [[buffer(5)]],
+                          constant int& s  [[buffer(6)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    int j = gid.x, i = gid.y;
+    if (i >= Hs || j >= Ws) return;
+    int si = min(i*s, H-1), sj = min(j*s, W-1);
+    out[i*Ws + j] = x[si*W + sj];
+}
+
+kernel void upsample_bilinear(device const float* x [[buffer(0)]],
+                              device float* out [[buffer(1)]],
+                              constant int& Hs [[buffer(2)]],
+                              constant int& Ws [[buffer(3)]],
+                              constant int& H  [[buffer(4)]],
+                              constant int& W  [[buffer(5)]],
+                              constant int& s  [[buffer(6)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    int j = gid.x, i = gid.y;
+    if (i >= H || j >= W) return;
+    float fy = (float)i / (float)s; int y0 = (int)fy; float wy = fy - y0;
+    int y1 = min(y0+1, Hs-1); y0 = min(y0, Hs-1);
+    float fx = (float)j / (float)s; int x0 = (int)fx; float wx = fx - x0;
+    int x1 = min(x0+1, Ws-1); x0 = min(x0, Ws-1);
+    float v00 = x[y0*Ws+x0], v01 = x[y0*Ws+x1];
+    float v10 = x[y1*Ws+x0], v11 = x[y1*Ws+x1];
+    float top = v00 + (v01-v00)*wx, bot = v10 + (v11-v10)*wx;
+    out[i*W + j] = top + (bot-top)*wy;
+}
+
 kernel void recombine_inverse(device const float* yd  [[buffer(0)]],
                               device const float* c1d [[buffer(1)]],
                               device const float* c2d [[buffer(2)]],
@@ -153,6 +190,8 @@ struct Ctx {
     id<MTLComputePipelineState> apply_ab = nil;
     id<MTLComputePipelineState> sub = nil;
     id<MTLComputePipelineState> recombine_inverse = nil;
+    id<MTLComputePipelineState> downsample_nn = nil;
+    id<MTLComputePipelineState> upsample_bilinear = nil;
     bool ok = false;
 
     // Reusable buffer pool (reallocated only when the image size changes), so
@@ -161,6 +200,7 @@ struct Ctx {
     int poolC = 0;
     id<MTLBuffer> bIn, bY, bC1, bC2, bYd, bC1d, bC2d, bOut;
     id<MTLBuffer> tHS, tA, tB, tII, tIP, tmI, tmP, tcI, tcIP, tma, tmb, tband;
+    id<MTLBuffer> tIs, tPs;  // low-res (subsampled) guide/src for fast guided filter
 };
 
 void ensure_pool(Ctx& c, size_t N, int C) {
@@ -177,6 +217,7 @@ void ensure_pool(Ctx& c, size_t N, int C) {
     c.tII = buf(N); c.tIP = buf(N);
     c.tmI = buf(N); c.tmP = buf(N); c.tcI = buf(N); c.tcIP = buf(N);
     c.tma = buf(N); c.tmb = buf(N); c.tband = buf(N);
+    c.tIs = buf(N); c.tPs = buf(N);
     c.poolN = N;
     c.poolC = C;
 }
@@ -213,6 +254,8 @@ Ctx& ctx() {
             c.apply_ab = make_pso(c.device, c.lib, "apply_ab");
             c.sub = make_pso(c.device, c.lib, "sub");
             c.recombine_inverse = make_pso(c.device, c.lib, "recombine_inverse");
+            c.downsample_nn = make_pso(c.device, c.lib, "downsample_nn");
+            c.upsample_bilinear = make_pso(c.device, c.lib, "upsample_bilinear");
         } catch (...) {
             return c;
         }
@@ -258,69 +301,121 @@ void denoise_metal(const float* in, float* out, int H, int W, int C, const Param
     id<MTLBuffer> bYd = c.bYd, bC1d = c.bC1d, bC2d = c.bC2d, bOut = c.bOut;
     id<MTLBuffer> tHS = c.tHS, tA = c.tA, tB = c.tB, tII = c.tII, tIP = c.tIP;
     id<MTLBuffer> tmI = c.tmI, tmP = c.tmP, tcI = c.tcI, tcIP = c.tcIP;
-    id<MTLBuffer> tma = c.tma, tmb = c.tmb, tband = c.tband;
+    id<MTLBuffer> tma = c.tma, tmb = c.tmb, tband = c.tband, tIs = c.tIs, tPs = c.tPs;
+
+    const bool timing = std::getenv("RDN_METAL_TIMING") != nullptr;
+    using clk = std::chrono::high_resolution_clock;
+    auto t0 = clk::now();
+    auto ms = [](clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
 
     @autoreleasepool {
         std::memcpy([bIn contents], in, N * C * sizeof(float));
+        auto t_copyin = clk::now();
 
         const MTLSize tg1 = MTLSizeMake(256, 1, 1);
-        const MTLSize grid1 = MTLSizeMake(N, 1, 1);
         const MTLSize tg2 = MTLSizeMake(16, 16, 1);
-        const MTLSize grid2 = MTLSizeMake(W, H, 1);
 
         // helper: one encoder per dispatch (encoders in a command buffer run in
         // order -> correct data dependencies without manual barriers).
-        auto disp1 = [&](id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
-                         NSArray* bufs, NSArray* offs,
-                         std::vector<std::pair<const void*, size_t>> consts) {
+        // 1D elementwise over `n` threads.
+        auto disp1n = [&](id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
+                          NSArray* bufs, std::vector<std::pair<const void*, size_t>> consts,
+                          size_t n) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             [e setComputePipelineState:pso];
-            for (NSUInteger i = 0; i < bufs.count; ++i)
-                [e setBuffer:bufs[i] offset:0 atIndex:i];
+            for (NSUInteger i = 0; i < bufs.count; ++i) [e setBuffer:bufs[i] offset:0 atIndex:i];
             NSUInteger idx = bufs.count;
             for (auto& cst : consts) [e setBytes:cst.first length:cst.second atIndex:idx++];
-            [e dispatchThreads:grid1 threadsPerThreadgroup:tg1];
+            [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:tg1];
             [e endEncoding];
         };
-        auto disp2 = [&](id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
-                         id<MTLBuffer> a, id<MTLBuffer> b, int r) {
+        auto disp1 = [&](id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso, NSArray* bufs,
+                         std::vector<std::pair<const void*, size_t>> consts) {
+            disp1n(cb, pso, bufs, consts, N);
+        };
+        // 2D box pass over an (h,w) grid.
+        auto disp2d = [&](id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
+                          id<MTLBuffer> a, id<MTLBuffer> b, int r, int h, int w) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             [e setComputePipelineState:pso];
             [e setBuffer:a offset:0 atIndex:0];
             [e setBuffer:b offset:0 atIndex:1];
-            [e setBytes:&H length:sizeof(int) atIndex:2];
-            [e setBytes:&W length:sizeof(int) atIndex:3];
+            [e setBytes:&h length:sizeof(int) atIndex:2];
+            [e setBytes:&w length:sizeof(int) atIndex:3];
             [e setBytes:&r length:sizeof(int) atIndex:4];
-            [e dispatchThreads:grid2 threadsPerThreadgroup:tg2];
+            [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:tg2];
             [e endEncoding];
         };
-        // box mean = boxsum_h then boxmean_v (via tHS scratch)
-        auto box_mean = [&](id<MTLCommandBuffer> cb, id<MTLBuffer> src, id<MTLBuffer> dst, int r) {
-            disp2(cb, c.boxsum_h, src, tHS, r);
-            disp2(cb, c.boxmean_v, tHS, dst, r);
+        // box mean over (h,w): boxsum_h then boxmean_v (via tHS scratch).
+        auto box_mean_d = [&](id<MTLCommandBuffer> cb, id<MTLBuffer> src, id<MTLBuffer> dst,
+                              int r, int h, int w) {
+            disp2d(cb, c.boxsum_h, src, tHS, r, h, w);
+            disp2d(cb, c.boxmean_v, tHS, dst, r, h, w);
         };
+        auto resample = [&](id<MTLCommandBuffer> cb, id<MTLComputePipelineState> pso,
+                            id<MTLBuffer> src, id<MTLBuffer> dst, int d0, int d1, int d2, int d3,
+                            int s, int gw, int gh) {
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:pso];
+            [e setBuffer:src offset:0 atIndex:0];
+            [e setBuffer:dst offset:0 atIndex:1];
+            [e setBytes:&d0 length:sizeof(int) atIndex:2];
+            [e setBytes:&d1 length:sizeof(int) atIndex:3];
+            [e setBytes:&d2 length:sizeof(int) atIndex:4];
+            [e setBytes:&d3 length:sizeof(int) atIndex:5];
+            [e setBytes:&s length:sizeof(int) atIndex:6];
+            [e dispatchThreads:MTLSizeMake(gw, gh, 1) threadsPerThreadgroup:tg2];
+            [e endEncoding];
+        };
+
+        // Exact guided filter (full resolution).
+        auto guided_exact = [&](id<MTLCommandBuffer> cb, id<MTLBuffer> I, id<MTLBuffer> P,
+                                id<MTLBuffer> dst, int r, float eps) {
+            disp1(cb, c.mul_sq_cross, @[ I, P, tII, tIP ], {});
+            box_mean_d(cb, I, tmI, r, H, W);
+            box_mean_d(cb, P, tmP, r, H, W);
+            box_mean_d(cb, tII, tcI, r, H, W);
+            box_mean_d(cb, tIP, tcIP, r, H, W);
+            disp1(cb, c.ab_stats, @[ tmI, tmP, tcI, tcIP, tA, tB ], {{&eps, sizeof(float)}});
+            box_mean_d(cb, tA, tma, r, H, W);
+            box_mean_d(cb, tB, tmb, r, H, W);
+            disp1(cb, c.apply_ab, @[ tma, tmb, I, dst ], {});
+        };
+
+        // Fast guided filter: a/b statistics on an s-subsampled grid, bilinearly
+        // upsampled, applied against the full-res guide (edges preserved).
         auto guided = [&](id<MTLCommandBuffer> cb, id<MTLBuffer> I, id<MTLBuffer> P,
-                          id<MTLBuffer> dst, int r, float eps) {
-            disp1(cb, c.mul_sq_cross, @[ I, P, tII, tIP ], nil, {});
-            box_mean(cb, I, tmI, r);
-            box_mean(cb, P, tmP, r);
-            box_mean(cb, tII, tcI, r);
-            box_mean(cb, tIP, tcIP, r);
-            disp1(cb, c.ab_stats, @[ tmI, tmP, tcI, tcIP, tA, tB ], nil,
-                  {{&eps, sizeof(float)}});
-            box_mean(cb, tA, tma, r);
-            box_mean(cb, tB, tmb, r);
-            disp1(cb, c.apply_ab, @[ tma, tmb, I, dst ], nil, {});
+                          id<MTLBuffer> dst, int r, float eps, int s) {
+            if (s <= 1) { guided_exact(cb, I, P, dst, r, eps); return; }
+            int Hs = (H + s - 1) / s, Ws = (W + s - 1) / s;
+            size_t Ns = (size_t)Hs * Ws;
+            int rs = (r + s / 2) / s; if (rs < 1) rs = 1;
+            resample(cb, c.downsample_nn, I, tIs, H, W, Hs, Ws, s, Ws, Hs);
+            resample(cb, c.downsample_nn, P, tPs, H, W, Hs, Ws, s, Ws, Hs);
+            disp1n(cb, c.mul_sq_cross, @[ tIs, tPs, tII, tIP ], {}, Ns);
+            box_mean_d(cb, tIs, tmI, rs, Hs, Ws);
+            box_mean_d(cb, tPs, tmP, rs, Hs, Ws);
+            box_mean_d(cb, tII, tcI, rs, Hs, Ws);
+            box_mean_d(cb, tIP, tcIP, rs, Hs, Ws);
+            disp1n(cb, c.ab_stats, @[ tmI, tmP, tcI, tcIP, tA, tB ], {{&eps, sizeof(float)}}, Ns);
+            box_mean_d(cb, tA, tII, rs, Hs, Ws);   // a -> mean_a (low res), reuse tII
+            box_mean_d(cb, tB, tIP, rs, Hs, Ws);   // b -> mean_b (low res), reuse tIP
+            resample(cb, c.upsample_bilinear, tII, tma, Hs, Ws, H, W, s, W, H);
+            resample(cb, c.upsample_bilinear, tIP, tmb, Hs, Ws, H, W, s, W, H);
+            disp1(cb, c.apply_ab, @[ tma, tmb, I, dst ], {});
         };
 
         // CB1: forward+opponent, then detail band of luma (y - box(y,1))
         id<MTLCommandBuffer> cb1 = [c.queue commandBuffer];
-        disp1(cb1, c.forward_opponent, @[ bIn, bY, bC1, bC2 ], nil,
+        disp1(cb1, c.forward_opponent, @[ bIn, bY, bC1, bC2 ],
               {{&white, sizeof(float)}, {&inv_gamma, sizeof(float)}, {&C, sizeof(int)}});
-        box_mean(cb1, bY, tmI, 1);                 // reuse tmI as smooth(y)
-        disp1(cb1, c.sub, @[ bY, tmI, tband ], nil, {});
+        box_mean_d(cb1, bY, tmI, 1, H, W);         // reuse tmI as smooth(y)
+        disp1(cb1, c.sub, @[ bY, tmI, tband ], {});
         [cb1 commit];
         [cb1 waitUntilCompleted];
+        auto t_cb1 = clk::now();
 
         // sigma = 1.4826 * MAD of the band over a strided sample (shared memory)
         const float* band = (const float*)[tband contents];
@@ -340,17 +435,29 @@ void denoise_metal(const float* in, float* out, int H, int W, int C, const Param
         float lum_eps = (float)std::pow(std::max(p.luminance, 0.0f) / 50.0 * sig, 2.0) + 1e-12f;
         float col_eps = (float)std::pow(std::max(p.color, 0.0f) / 50.0 * 3.0 * sig, 2.0) + 1e-12f;
 
-        // CB2: guided luma (self) + luma-guided chroma, then recombine+inverse
+        // CB2: guided luma (self) + luma-guided chroma, then recombine+inverse.
+        // Fast guided filter: chroma uses subsample, luma uses subsample/2.
+        int chroma_s = p.subsample < 1 ? 1 : p.subsample;
+        int luma_s = chroma_s <= 1 ? 1 : chroma_s / 2;
         id<MTLCommandBuffer> cb2 = [c.queue commandBuffer];
-        guided(cb2, bY, bY, bYd, p.lum_radius, lum_eps);
-        guided(cb2, bYd, bC1, bC1d, p.color_radius, col_eps);
-        guided(cb2, bYd, bC2, bC2d, p.color_radius, col_eps);
-        disp1(cb2, c.recombine_inverse, @[ bYd, bC1d, bC2d, bIn, bOut ], nil,
+        guided(cb2, bY, bY, bYd, p.lum_radius, lum_eps, luma_s);
+        guided(cb2, bYd, bC1, bC1d, p.color_radius, col_eps, chroma_s);
+        guided(cb2, bYd, bC2, bC2d, p.color_radius, col_eps, chroma_s);
+        disp1(cb2, c.recombine_inverse, @[ bYd, bC1d, bC2d, bIn, bOut ],
               {{&white, sizeof(float)}, {&gamma, sizeof(float)}, {&C, sizeof(int)}});
+        auto t_sigma = clk::now();
         [cb2 commit];
         [cb2 waitUntilCompleted];
+        auto t_cb2 = clk::now();
 
         std::memcpy(out, [bOut contents], N * C * sizeof(float));
+        auto t_copyout = clk::now();
+        if (timing) {
+            std::fprintf(stderr,
+                "[metal] copyin=%.2f cb1=%.2f sigma=%.2f cb2=%.2f copyout=%.2f total=%.2f ms\n",
+                ms(t0, t_copyin), ms(t_copyin, t_cb1), ms(t_cb1, t_sigma),
+                ms(t_sigma, t_cb2), ms(t_cb2, t_copyout), ms(t0, t_copyout));
+        }
     }
 }
 

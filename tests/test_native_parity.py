@@ -55,7 +55,7 @@ def test_metal_matches_cpu():
     noisy = _scene(3)
     white = float(np.percentile(noisy[:, :, :3].mean(2), 99.5)) + 1e-8
     cpu = denoise_native(noisy, white=white, device="cpu", subsample=1)  # exact
-    gpu = denoise_native(noisy, white=white, device="metal")
+    gpu = denoise_native(noisy, white=white, device="metal", subsample=1)  # exact
     assert gpu.shape == cpu.shape
     assert gpu.dtype == np.float32
     assert np.isfinite(gpu).all()
