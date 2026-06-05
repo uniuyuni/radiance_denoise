@@ -16,14 +16,26 @@ endif()
 find_package(pybind11 CONFIG REQUIRED)
 find_package(OpenMP)
 
+if(APPLE)
+    set(GPU_SRC src/metal.mm)
+    set_source_files_properties(src/metal.mm PROPERTIES
+        COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+else()
+    set(GPU_SRC src/metal_stub.cpp)
+endif()
+
 pybind11_add_module(_native
     src/dispatch.cpp
     src/cpu.cpp
-    src/metal_stub.cpp
+    ${GPU_SRC}
     bindings/module.cpp
 )
 target_include_directories(_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(_native PRIVATE -O3)
+
+if(APPLE)
+    target_link_libraries(_native PRIVATE "-framework Metal" "-framework Foundation")
+endif()
 
 if(OpenMP_CXX_FOUND)
     target_link_libraries(_native PRIVATE OpenMP::OpenMP_CXX)

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from radiance_denoise.denoise import denoise
-from radiance_denoise.native import HAVE_NATIVE, denoise_native
+from radiance_denoise.native import HAVE_NATIVE, denoise_native, metal_available
 
 pytestmark = pytest.mark.skipif(not HAVE_NATIVE, reason="native extension not built")
 
@@ -48,3 +48,27 @@ def test_native_grayscale():
     assert out.shape == noisy.shape
     assert np.isfinite(out).all()
     assert (out >= 0).all()
+
+
+@pytest.mark.skipif(not metal_available(), reason="no Metal GPU")
+def test_metal_matches_cpu():
+    noisy = _scene(3)
+    white = float(np.percentile(noisy[:, :, :3].mean(2), 99.5)) + 1e-8
+    cpu = denoise_native(noisy, white=white, device="cpu", subsample=1)  # exact
+    gpu = denoise_native(noisy, white=white, device="metal")
+    assert gpu.shape == cpu.shape
+    assert gpu.dtype == np.float32
+    assert np.isfinite(gpu).all()
+    assert (gpu >= 0).all()
+    rel = np.abs(gpu.astype(np.float64) - cpu.astype(np.float64)).mean() / (np.abs(cpu).mean() + 1e-6)
+    assert rel < 5e-3, f"GPU vs CPU rel mean diff {rel:.2e} too large"
+
+
+@pytest.mark.skipif(not metal_available(), reason="no Metal GPU")
+def test_metal_auto_selected():
+    # When a GPU is present, device='auto' should route to Metal (== explicit metal).
+    noisy = _scene(4)
+    white = float(np.percentile(noisy[:, :, :3].mean(2), 99.5)) + 1e-8
+    auto = denoise_native(noisy, white=white, device="auto")
+    metal = denoise_native(noisy, white=white, device="metal")
+    assert np.array_equal(auto, metal)
