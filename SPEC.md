@@ -54,16 +54,22 @@ uses the luma-only path). Constants `S3=√3, S2=√2, S6=√6`.
 4. **Noise estimate** (perceptual luma): finest à trous detail band
    `d = Y − box(Y, r=1)`, then robust std
    `σ = 1.4826 · median(|d − median(d)|)`.
-   Per-channel regularizers:
-   `lum_eps = (luminance/50 · σ)²`, `col_eps = (color/50 · 3σ)²`.
+   **Fixed full-strength** regularizers: `lum_eps = (2σ)²`, `col_eps = (6σ)²`.
+   The sliders are blend amounts: `tl = luminance/100`, `tc = color/100`.
 
-5. **Luma — edge-preserving.** Self-guided filter (guide = source):
-   `Yd = guided(Y, Y, r=2, lum_eps)`. Gentle; keeps texture/grain.
+5. **Luma — edge-preserving + blend.** Self-guided filter then mix toward it:
+   `Yf = guided(Y, Y, r=2, lum_eps)`, `Yd = Y + tl·(Yf − Y)`.
 
-6. **Chroma — edge-aware, guided by luma.**
-   `C1d = guided(Yd, C1, r=8, col_eps)`, `C2d = guided(Yd, C2, r=8, col_eps)`.
+6. **Chroma — edge-aware (guided by luma) + blend.**
+   `C1f = guided(Yd, C1, r=8, col_eps)`, `C1d = C1 + tc·(C1f − C1)` (same for C2).
    Using denoised luma as the guide stops color bleeding across luminance/color
-   edges and prevents desaturation; chroma is smoothed hard (large radius).
+   edges and prevents desaturation.
+
+   *Why blend instead of metering with eps:* luma and chroma noise are
+   uncorrelated, so the cross-guided filter drives the guided coefficient `a → 0`
+   and smooths chroma to its local mean **regardless of `col_eps`**. eps cannot
+   meter chroma strength; the linear blend can. The same blend is applied to luma
+   for a single, predictable 0–100 response (residual noise ∝ `1 − slider/100`).
 
 7. **Inverse opponent:**
    ```
@@ -106,8 +112,8 @@ count, not radius.
 
 | name | default | range | effect |
 |------|---------|-------|--------|
-| `luminance` | 50 | 0–100 | luma NR strength (sets `lum_eps`) |
-| `color` | 50 | 0–100 | chroma NR strength (sets `col_eps`) |
+| `luminance` | 50 | 0–100 | luma NR amount — linear blend toward the full denoise (0 = off, 100 = full); residual noise ∝ `1 − luminance/100` |
+| `color` | 50 | 0–100 | chroma NR amount — same linear blend |
 | `gamma` | 2.2 | >0 | perceptual curve exponent; **match the display** |
 | `white` | auto | >0 | linear value → 1.0 before gamma; **match the display** |
 | `lum_radius` | 2 | — | luma guided-filter window |

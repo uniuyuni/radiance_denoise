@@ -15,6 +15,11 @@ constexpr double S3 = 1.7320508075688772;  // sqrt(3)
 constexpr double S2 = 1.4142135623730951;  // sqrt(2)
 constexpr double S6 = 2.449489742783178;   // sqrt(6)
 
+// "Full strength" guided-filter regularizers in units of the perceptual noise
+// std; luminance/color (0..100) then linearly blend toward this full denoise.
+constexpr double LUM_K = 2.0;
+constexpr double COL_K = 6.0;
+
 using Buf = std::vector<float>;
 
 // Border-normalized box mean over a (2r+1)^2 window. Separable: horizontal sum
@@ -276,30 +281,41 @@ void denoise_cpu(const float* in, float* out, int H, int W, int C, const Params&
             c2[k] = (float)((d0 - 2.0 * d1 + d2) / S6);
         }
         double sig = perceptual_noise(y, H, W, stat_step);
-        float lum_eps = (float)std::pow(std::max(p.luminance, 0.0f) / 50.0 * sig, 2.0) + 1e-12f;
-        float col_eps = (float)std::pow(std::max(p.color, 0.0f) / 50.0 * 3.0 * sig, 2.0) + 1e-12f;
+        // Fixed full-strength filters; luminance/color (0..100) linearly blend
+        // toward them (see perceptual.py / SPEC: chroma eps can't meter strength).
+        float lum_eps = (float)std::pow(LUM_K * sig, 2.0) + 1e-12f;
+        float col_eps = (float)std::pow(COL_K * sig, 2.0) + 1e-12f;
+        float tl = std::max(p.luminance, 0.0f) / 100.0f;
+        float tc = std::max(p.color, 0.0f) / 100.0f;
 
         int chroma_s = p.subsample < 1 ? 1 : p.subsample;
         int luma_s = chroma_s <= 1 ? 1 : chroma_s / 2;  // luma carries detail -> gentler
-        Buf yd, c1d, c2d;
-        guided_filter(y, y, yd, H, W, p.lum_radius, lum_eps, luma_s);
-        guided_filter(yd, c1, c1d, H, W, p.color_radius, col_eps, chroma_s);
-        guided_filter(yd, c2, c2d, H, W, p.color_radius, col_eps, chroma_s);
+        Buf yf, c1f, c2f, yd(N);
+        guided_filter(y, y, yf, H, W, p.lum_radius, lum_eps, luma_s);
+#pragma omp parallel for schedule(static)
+        for (long k = 0; k < (long)N; ++k) yd[k] = y[k] + tl * (yf[k] - y[k]);
+        guided_filter(yd, c1, c1f, H, W, p.color_radius, col_eps, chroma_s);
+        guided_filter(yd, c2, c2f, H, W, p.color_radius, col_eps, chroma_s);
 
 #pragma omp parallel for schedule(static)
         for (long k = 0; k < (long)N; ++k) {
-            double Y = yd[k], A = c1d[k], B = c2d[k];
+            double Y = yd[k];
+            double A = c1[k] + tc * (c1f[k] - c1[k]);
+            double B = c2[k] + tc * (c2f[k] - c2[k]);
             PD[0][k] = (float)(Y / S3 + A / S2 + B / S6);
             PD[1][k] = (float)(Y / S3 - 2.0 * B / S6);
             PD[2][k] = (float)(Y / S3 - A / S2 + B / S6);
         }
     } else {
-        Buf yd;
+        Buf yf;
         double sig = perceptual_noise(P[0], H, W, stat_step);
-        float lum_eps = (float)std::pow(std::max(p.luminance, 0.0f) / 50.0 * sig, 2.0) + 1e-12f;
+        float lum_eps = (float)std::pow(LUM_K * sig, 2.0) + 1e-12f;
+        float tl = std::max(p.luminance, 0.0f) / 100.0f;
         int luma_s = p.subsample <= 1 ? 1 : p.subsample / 2;
-        guided_filter(P[0], P[0], yd, H, W, p.lum_radius, lum_eps, luma_s);
-        PD[0] = yd;
+        guided_filter(P[0], P[0], yf, H, W, p.lum_radius, lum_eps, luma_s);
+        const Buf& p0 = P[0];
+#pragma omp parallel for schedule(static)
+        for (long k = 0; k < (long)N; ++k) PD[0][k] = p0[k] + tl * (yf[k] - p0[k]);
     }
 
     // inverse perceptual transform -> linear

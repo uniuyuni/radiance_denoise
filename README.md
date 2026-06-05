@@ -79,8 +79,8 @@ Key parameters (both APIs):
 
 | name | default | meaning |
 |------|---------|---------|
-| `luminance` | 50 | luma NR strength, 0–100 (Lightroom-style) |
-| `color` | 50 | chroma NR strength, 0–100 |
+| `luminance` | 50 | luma NR amount, 0–100 (linear: 0 = off, 100 = full) |
+| `color` | 50 | chroma NR amount, 0–100 (linear: 0 = off, 100 = full) |
 | `gamma`, `white` | 2.2, auto | perceptual transform — **match your display tonemap** so density is preserved end to end (`white` = linear value mapped to 1.0; auto = 99.5th percentile) |
 | `device` | `"auto"` | `"auto"` / `"cpu"` / `"metal"` (native only) |
 | `subsample` | 4 | fast guided-filter ratio; `1` = exact (numpy-identical), `4` ≈ same look, much faster (native only) |

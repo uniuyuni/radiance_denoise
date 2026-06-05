@@ -56,6 +56,26 @@ def test_jensen_gap_perceptual_is_denser_in_shadows():
     assert gamma_then_denoise < linear_then_gamma  # perceptual stays denser/darker
 
 
+def test_strength_sliders_are_monotone():
+    """luminance/color must meter the amount of noise removed across 0..100 (a
+    plain blend), not saturate immediately. Residual noise should fall as the
+    slider rises, and 0 should be a near-passthrough."""
+    _, noisy = _color_scene(9)
+
+    def residual(out):  # std of a Laplacian high-pass (noise proxy)
+        hp = out[1:-1, 1:-1] - 0.25 * (
+            out[:-2, 1:-1] + out[2:, 1:-1] + out[1:-1, :-2] + out[1:-1, 2:]
+        )
+        return float(hp.std())
+
+    rin = residual(noisy)
+    r0 = residual(denoise_perceptual(noisy, luminance=0, color=0))
+    r25 = residual(denoise_perceptual(noisy, luminance=25, color=25))
+    r75 = residual(denoise_perceptual(noisy, luminance=75, color=75))
+    assert abs(r0 - rin) < 0.02 * rin + 1e-6   # 0 ~ passthrough
+    assert r75 < r25 < r0                       # more slider -> less noise
+
+
 def test_perceptual_preserves_edge():
     rng = np.random.default_rng(5)
     H = W = 128

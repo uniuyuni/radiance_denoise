@@ -123,6 +123,15 @@ kernel void sub(device const float* a [[buffer(0)]],
     out[gid] = a[gid] - b[gid];
 }
 
+// out = a + t*(b - a)  (linear blend: original a -> filtered b by strength t)
+kernel void lerp(device const float* a [[buffer(0)]],
+                 device const float* b [[buffer(1)]],
+                 device float* out [[buffer(2)]],
+                 constant float& t [[buffer(3)]],
+                 uint gid [[thread_position_in_grid]]) {
+    out[gid] = a[gid] + t * (b[gid] - a[gid]);
+}
+
 kernel void downsample_nn(device const float* x [[buffer(0)]],
                           device float* out [[buffer(1)]],
                           constant int& H  [[buffer(2)]],
@@ -189,6 +198,7 @@ struct Ctx {
     id<MTLComputePipelineState> ab_stats = nil;
     id<MTLComputePipelineState> apply_ab = nil;
     id<MTLComputePipelineState> sub = nil;
+    id<MTLComputePipelineState> lerp = nil;
     id<MTLComputePipelineState> recombine_inverse = nil;
     id<MTLComputePipelineState> downsample_nn = nil;
     id<MTLComputePipelineState> upsample_bilinear = nil;
@@ -253,6 +263,7 @@ Ctx& ctx() {
             c.ab_stats = make_pso(c.device, c.lib, "ab_stats");
             c.apply_ab = make_pso(c.device, c.lib, "apply_ab");
             c.sub = make_pso(c.device, c.lib, "sub");
+            c.lerp = make_pso(c.device, c.lib, "lerp");
             c.recombine_inverse = make_pso(c.device, c.lib, "recombine_inverse");
             c.downsample_nn = make_pso(c.device, c.lib, "downsample_nn");
             c.upsample_bilinear = make_pso(c.device, c.lib, "upsample_bilinear");
@@ -432,17 +443,25 @@ void denoise_metal(const float* in, float* out, int H, int W, int C, const Param
         double m0 = med(samp);
         for (auto& v : samp) v = (float)std::fabs((double)v - m0);
         double sig = 1.4826 * med(samp) + 1e-12;
-        float lum_eps = (float)std::pow(std::max(p.luminance, 0.0f) / 50.0 * sig, 2.0) + 1e-12f;
-        float col_eps = (float)std::pow(std::max(p.color, 0.0f) / 50.0 * 3.0 * sig, 2.0) + 1e-12f;
+        // Fixed full-strength filters; luminance/color (0..100) linearly blend
+        // toward them (chroma eps can't meter strength -- see SPEC).
+        const double LUM_K = 2.0, COL_K = 6.0;
+        float lum_eps = (float)std::pow(LUM_K * sig, 2.0) + 1e-12f;
+        float col_eps = (float)std::pow(COL_K * sig, 2.0) + 1e-12f;
+        float tl = std::max(p.luminance, 0.0f) / 100.0f;
+        float tc = std::max(p.color, 0.0f) / 100.0f;
 
-        // CB2: guided luma (self) + luma-guided chroma, then recombine+inverse.
+        // CB2: guided luma (self) + luma-guided chroma, blend by strength, recombine.
         // Fast guided filter: chroma uses subsample, luma uses subsample/2.
         int chroma_s = p.subsample < 1 ? 1 : p.subsample;
         int luma_s = chroma_s <= 1 ? 1 : chroma_s / 2;
         id<MTLCommandBuffer> cb2 = [c.queue commandBuffer];
-        guided(cb2, bY, bY, bYd, p.lum_radius, lum_eps, luma_s);
-        guided(cb2, bYd, bC1, bC1d, p.color_radius, col_eps, chroma_s);
-        guided(cb2, bYd, bC2, bC2d, p.color_radius, col_eps, chroma_s);
+        guided(cb2, bY, bY, tband, p.lum_radius, lum_eps, luma_s);     // tband = Yf
+        disp1(cb2, c.lerp, @[ bY, tband, bYd ], {{&tl, sizeof(float)}});  // bYd = blend
+        guided(cb2, bYd, bC1, tband, p.color_radius, col_eps, chroma_s);  // tband = C1f
+        disp1(cb2, c.lerp, @[ bC1, tband, bC1d ], {{&tc, sizeof(float)}});
+        guided(cb2, bYd, bC2, tband, p.color_radius, col_eps, chroma_s);  // tband = C2f
+        disp1(cb2, c.lerp, @[ bC2, tband, bC2d ], {{&tc, sizeof(float)}});
         disp1(cb2, c.recombine_inverse, @[ bYd, bC1d, bC2d, bIn, bOut ],
               {{&white, sizeof(float)}, {&gamma, sizeof(float)}, {&C, sizeof(int)}});
         auto t_sigma = clk::now();

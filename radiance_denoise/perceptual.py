@@ -31,6 +31,11 @@ from .multiscale import _mad_std, atrous_decompose
 
 _S3, _S2, _S6 = math.sqrt(3.0), math.sqrt(2.0), math.sqrt(6.0)
 
+# "Full strength" guided-filter regularizers, in units of the perceptual noise
+# std. luminance/color (0..100) then linearly blend toward this full denoise.
+_LUM_K = 2.0
+_COL_K = 6.0
+
 
 def to_perceptual(linear: np.ndarray, white: float, gamma: float) -> np.ndarray:
     return (np.clip(np.asarray(linear, np.float64), 0.0, None) / white) ** (1.0 / gamma)
@@ -78,12 +83,21 @@ def denoise_perceptual(
         c2 = (d0 - 2.0 * d1 + d2) / _S6
 
         sig = _perceptual_noise(y)
-        lum_eps = (max(luminance, 0.0) / 50.0 * sig) ** 2 + 1e-12
-        col_eps = (max(color, 0.0) / 50.0 * 3.0 * sig) ** 2 + 1e-12
+        # Fixed "full strength" filters; luminance/color are a 0..100 linear MIX
+        # toward them. The chroma cross-guided filter removes ~all color noise
+        # regardless of eps (luma/chroma noise are uncorrelated -> a~0), so eps
+        # cannot meter strength -- the blend does, giving a meaningful slider.
+        lum_eps = (_LUM_K * sig) ** 2 + 1e-12
+        col_eps = (_COL_K * sig) ** 2 + 1e-12
+        tl = max(luminance, 0.0) / 100.0
+        tc = max(color, 0.0) / 100.0
 
-        yd = guided_self(y, lum_radius, lum_eps)          # edge-preserving luma
-        c1d = guided_filter(yd, c1, color_radius, col_eps)  # luma-guided chroma
-        c2d = guided_filter(yd, c2, color_radius, col_eps)
+        yf = guided_self(y, lum_radius, lum_eps)            # edge-preserving luma
+        yd = y + tl * (yf - y)
+        c1f = guided_filter(yd, c1, color_radius, col_eps)  # luma-guided chroma
+        c2f = guided_filter(yd, c2, color_radius, col_eps)
+        c1d = c1 + tc * (c1f - c1)
+        c2d = c2 + tc * (c2f - c2)
 
         r = yd / _S3 + c1d / _S2 + c2d / _S6
         g = yd / _S3 - 2.0 * c2d / _S6
@@ -91,8 +105,10 @@ def denoise_perceptual(
         pd = np.stack([r, g, b] + [p[:, :, c] for c in range(3, chans)], axis=2)
     else:
         sig = _perceptual_noise(p[:, :, 0])
-        lum_eps = (max(luminance, 0.0) / 50.0 * sig) ** 2 + 1e-12
-        pd = guided_self(p[:, :, 0], lum_radius, lum_eps)[:, :, None]
+        lum_eps = (_LUM_K * sig) ** 2 + 1e-12
+        tl = max(luminance, 0.0) / 100.0
+        yf = guided_self(p[:, :, 0], lum_radius, lum_eps)
+        pd = (p[:, :, 0] + tl * (yf - p[:, :, 0]))[:, :, None]
 
     out = from_perceptual(pd, white, gamma)
     out = out[:, :, 0] if squeeze else out
